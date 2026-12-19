@@ -421,6 +421,7 @@ type RoutedInputs = {
   readonly runAction: PullRequestActionInput;
   readonly summary: PullRequestRef;
   readonly detail: PullRequestRef;
+  readonly checks: PullRequestRef;
   readonly invalidate: PullRequestInvalidateInput;
 };
 type MutationInputs = {
@@ -521,6 +522,7 @@ const makeEmptyTrace = () => ({
   mutationInputs: [] as Array<unknown>,
   localIdentityInputs: [] as Array<unknown>,
   summaryAllowStale: [] as Array<boolean | undefined>,
+  checksAllowStale: [] as Array<boolean | undefined>,
   identities: [] as Array<string>,
   mutations: [] as Array<{
     readonly environment: string;
@@ -812,6 +814,8 @@ const installHostHandlers = (host: FakeHost, sim: HostSim, trace: StoryTrace) =>
   );
 
   host.setRpcHandler(WS_METHODS.pullRequestsChecks, ({ socket, request, interrupted }) => {
+    const payload = (request.payload ?? {}) as { readonly allowStale?: boolean };
+    trace.checksAllowStale.push(payload.allowStale);
     const readIndex = sim.counts.checks++;
     return cfg.hold === "checksAfterFirst" && readIndex > 0
       ? Deferred.await(interrupted).pipe(Effect.ensuring(Effect.void))
@@ -961,6 +965,8 @@ const dispatchRoute = <K extends keyof RoutedInputs>(
       return route(WS_METHODS.pullRequestsSummary, input as PullRequestRef);
     case "detail":
       return route(WS_METHODS.pullRequestsDetail, input as PullRequestRef);
+    case "checks":
+      return route(WS_METHODS.pullRequestsChecks, input as PullRequestRef);
     case "invalidate":
       return route(WS_METHODS.pullRequestsInvalidate, input as PullRequestInvalidateInput);
   }
@@ -1589,6 +1595,7 @@ export const PullRequests = {
     readonly localIdentityInputs?: ReadonlyArray<unknown>;
     readonly mutationInputs?: ReadonlyArray<unknown>;
     readonly summaryAllowStale?: ReadonlyArray<boolean | undefined>;
+    readonly checksAllowStale?: ReadonlyArray<boolean | undefined>;
     readonly alternateContacted?: number;
     readonly probeCount?: number;
     readonly identityCountFor?: readonly [string, number];
@@ -1608,6 +1615,7 @@ export const PullRequests = {
         "localIdentityInputs",
         "mutationInputs",
         "summaryAllowStale",
+        "checksAllowStale",
         "alternateContacted",
         "probeCount",
       ] as const) {

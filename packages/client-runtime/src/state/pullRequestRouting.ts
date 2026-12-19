@@ -136,6 +136,28 @@ const connectedSession = (
     )
     .pipe(Effect.orElseSucceed(() => Option.none()));
 
+const alternateCanServe = Effect.fn("PullRequestRouting.alternateCanServe")(function* (
+  registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
+  originId: EnvironmentId,
+  id: EnvironmentId,
+  tag: EnvironmentUnaryRpcTag,
+) {
+  if (id === originId) return false;
+  if (!(yield* routingAllowed(registry, originId, id, writes.has(tag)))) return false;
+  const connected = yield* connectedSession(registry, id);
+  if (Option.isNone(connected)) return false;
+  if (tag === WS_METHODS.pullRequestsChecks) {
+    return yield* connected.value.initialConfig.pipe(
+      Effect.map((config) => config.environment.capabilities.pullRequestChecks === true),
+      Effect.timeout("2 seconds"),
+      Effect.catchCause((cause) =>
+        Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(false),
+      ),
+    );
+  }
+  return true;
+});
+
 function shareMetadataRead<A, R>(
   pending: PendingMetadata<A>,
   key: string,
@@ -400,21 +422,7 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
         : operation.pipe(Effect.tap(() => invalidateReaders));
     const alternatives = [];
     for (const [id, entry] of entries) {
-      if (id === origin.target.environmentId) continue;
-      if (!(yield* routingAllowed(registry, origin.target.environmentId, id, writes.has(tag))))
-        continue;
-      const connected = yield* connectedSession(registry, id);
-      if (Option.isNone(connected)) continue;
-      if (tag === WS_METHODS.pullRequestsChecks) {
-        const supported = yield* connected.value.initialConfig.pipe(
-          Effect.map((config) => config.environment.capabilities.pullRequestChecks === true),
-          Effect.timeout("2 seconds"),
-          Effect.catchCause((cause) =>
-            Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(false),
-          ),
-        );
-        if (!supported) continue;
-      }
+      if (!(yield* alternateCanServe(registry, origin.target.environmentId, id, tag))) continue;
       alternatives.push({ id, local: isLocal(entry) });
     }
     if (alternatives.length === 0) return yield* finish(fallbackSource);
@@ -591,14 +599,13 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
     }
     let hasConnectedAlternate = false;
     for (const id of entries.keys()) {
-      if (id === origin.target.environmentId) continue;
-      if (!(yield* routingAllowed(registry, origin.target.environmentId, id, false))) continue;
-      if (Option.isSome(yield* connectedSession(registry, id))) {
+      if (yield* alternateCanServe(registry, origin.target.environmentId, id, tag)) {
         hasConnectedAlternate = true;
         break;
       }
     }
     if (!hasConnectedAlternate) return yield* observeOrigin(request(tag, input));
+    const originalSource = yield* Effect.cached(observeOrigin(request(tag, input)));
     const strictInput = { ...input, allowStale: false };
     let sourceStarted = false;
     let sourceTimedOut = false;
@@ -616,7 +623,7 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
     );
     // Without routing the strict, capped read buys nothing: read as a single environment would.
     const unroutedSource = Effect.suspend(() =>
-      !sourceStarted || sourceTimedOut ? observeOrigin(request(tag, input)) : source,
+      !sourceStarted || sourceTimedOut ? originalSource : source,
     );
     const sourceEntry = entries.get(origin.target.environmentId);
     const routed = routedRequest(tag, strictInput, source, unroutedSource);
@@ -628,7 +635,7 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
       Effect.catch((error) =>
         input.allowStale !== false &&
         (tag === WS_METHODS.pullRequestsSummary || tag === WS_METHODS.pullRequestsDetail)
-          ? observeOrigin(request(tag, input))
+          ? originalSource
           : Effect.fail(error),
       ),
     );

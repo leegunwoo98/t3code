@@ -714,6 +714,34 @@ describe("Spec: Pull Requests Routing, Mutations, Optimistic State, Persistence,
             identityCountFor: ["remoteOrigin", 1],
             summaryAllowStale: [undefined, undefined],
           }),
+
+          // Failing uncapped fallback on an unroutable remote origin issues only one origin read.
+          PullRequests.resetTraces(),
+          PullRequests.configureHost(ORIGIN_HOST, { failSummary: RUN_ACTION_LOST }),
+          PullRequests.route(
+            ORIGIN_HOST,
+            "summary",
+            { ...adoRef, repository: "org/project/_git/fail-repo" },
+            { allowFailure: true },
+          ),
+          PullRequests.expectLastResult({ failureTag: "PullRequestOperationError" }),
+          PullRequests.expectTrace({
+            identityCountFor: ["remoteOrigin", 1],
+            summaryAllowStale: [undefined],
+            calls: ["remoteOrigin:identity", "remoteOrigin:read"],
+          }),
+
+          // Connected alternates without pullRequestChecks capability skip strict routing on checks.
+          PullRequests.resetTraces(),
+          PullRequests.route(LOCAL_ORIGIN_HOST, "checks", {
+            ...adoRef,
+            repository: "org/project/_git/checks-repo",
+          }),
+          PullRequests.expectLastResult({ successMatch: { state: "open" } }),
+          PullRequests.expectTrace({
+            identityCountFor: ["localOrigin", 0],
+            checksAllowStale: [undefined],
+          }),
         );
       },
     );
