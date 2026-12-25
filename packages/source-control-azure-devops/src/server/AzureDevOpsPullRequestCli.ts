@@ -1066,6 +1066,34 @@ const make = Effect.gen(function* () {
         if (BLOB_ID.test(id) && !requested.has(key)) requested.set(key, id);
       }
       if (requested.size === 0) return new Map<string, AzureDevOpsItemContent>();
+      const ids = [...requested.values()];
+      const contentsOf = (zip: Uint8Array) => {
+        const entries = readBlobZip(zip, BLOB_MAX_BYTES, BLOB_BATCH_MAX_BYTES);
+        if (entries === null) return null;
+        const contents = new Map<string, AzureDevOpsItemContent>();
+        for (const [id, bytes] of entries) {
+          const content = requested.has(id) ? blobContent(bytes) : null;
+          if (content !== null) contents.set(id, content);
+        }
+        return contents;
+      };
+      const url = restUrl(input.location, "blobs");
+      const answer =
+        url === undefined
+          ? Option.none<Uint8Array | null>()
+          : yield* rest.postForZip({
+              cwd: input.cwd,
+              url,
+              body: ids,
+              maxOutputBytes: BLOB_ARCHIVE_MAX_BYTES,
+            });
+      if (Option.isSome(answer) && answer.value === null) {
+        return new Map<string, AzureDevOpsItemContent>();
+      }
+      // An archive this cannot read is read again through az, which keeps its own errors.
+      const zipOverRest = Option.getOrNull(answer);
+      const overRest = zipOverRest === null ? null : contentsOf(zipOverRest);
+      if (overRest !== null) return overRest;
       const readFailure = (cause: unknown) =>
         new AzureDevOpsPullRequestReadError({
           command: "az",
@@ -1082,10 +1110,7 @@ const make = Effect.gen(function* () {
           // invoke refuses to overwrite its output, so the archive gets a name nothing holds yet.
           const archive = `${directory}/blobs.zip`;
           yield* fileSystem
-            .writeFileString(
-              request,
-              `[${[...requested.values()].map((id) => `"${id}"`).join(",")}]`,
-            )
+            .writeFileString(request, `[${ids.map((id) => `"${id}"`).join(",")}]`)
             .pipe(Effect.mapError(readFailure));
           yield* azure.execute({
             cwd: input.cwd,
@@ -1116,16 +1141,9 @@ const make = Effect.gen(function* () {
             Effect.map((info) => Number(info.size)),
             Effect.mapError(readFailure),
           );
-          const contents = new Map<string, AzureDevOpsItemContent>();
-          if (size > BLOB_ARCHIVE_MAX_BYTES) return contents;
+          if (size > BLOB_ARCHIVE_MAX_BYTES) return new Map<string, AzureDevOpsItemContent>();
           const zip = yield* fileSystem.readFile(archive).pipe(Effect.mapError(readFailure));
-          const entries = readBlobZip(zip, BLOB_MAX_BYTES, BLOB_BATCH_MAX_BYTES);
-          if (entries === null) return yield* readFailure("Azure returned an unreadable archive.");
-          for (const [id, bytes] of entries) {
-            const content = requested.has(id) ? blobContent(bytes) : null;
-            if (content !== null) contents.set(id, content);
-          }
-          return contents;
+          return contentsOf(zip) ?? (yield* readFailure("Azure returned an unreadable archive."));
         }),
       );
     }),

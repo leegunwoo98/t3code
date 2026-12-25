@@ -20,6 +20,9 @@ const mockedExecute = vi.fn<AzureDevOpsCli.AzureDevOpsCli["Service"]["execute"]>
 const mockedGetJson = vi.fn<AzureDevOpsRest.AzureDevOpsRest["Service"]["getJson"]>(
   () => Effect.succeedNone,
 );
+const mockedPostForZip = vi.fn<AzureDevOpsRest.AzureDevOpsRest["Service"]["postForZip"]>(
+  () => Effect.succeedNone,
+);
 const ACME_REMOTE = "https://dev.azure.com/acme/platform/_git/web";
 const SAVED_ACME = Redacted.make("acme-pat");
 const mockedResolveCheckoutRemote = vi.fn<
@@ -46,7 +49,12 @@ const layer = it.layer(
           }),
       }),
     ),
-    Layer.provide(Layer.mock(AzureDevOpsRest.AzureDevOpsRest)({ getJson: mockedGetJson })),
+    Layer.provide(
+      Layer.mock(AzureDevOpsRest.AzureDevOpsRest)({
+        getJson: mockedGetJson,
+        postForZip: mockedPostForZip,
+      }),
+    ),
     Layer.provide(
       Layer.mock(AzureDevOpsCredentials.AzureDevOpsCredentials)({
         savedToken: mockedSavedToken,
@@ -174,6 +182,8 @@ afterEach(() => {
   mockedExecute.mockReset();
   mockedGetJson.mockReset();
   mockedGetJson.mockImplementation(() => Effect.succeedNone);
+  mockedPostForZip.mockReset();
+  mockedPostForZip.mockImplementation(() => Effect.succeedNone);
   mockedSavedToken.mockReset();
   mockedResolveCheckoutRemote.mockClear();
   mockedReadDefaults.mockClear();
@@ -743,6 +753,48 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
           [id("c")]: { contents: "", isBinary: true },
           [id("f")]: { contents: "stored\n", isBinary: false },
         });
+      }),
+  );
+
+  it.effect.each(["zip", "oversized", "unavailable", "unreadable"] as const)(
+    "reads a batch of files once when the REST answer is %s, starting az only as a fallback",
+    (rest) =>
+      Effect.gen(function* () {
+        const id = "a".repeat(40);
+        const zip = streamedZip([{ name: id, data: new TextEncoder().encode("text\n") }]);
+        if (rest !== "unavailable") {
+          mockedPostForZip.mockReturnValueOnce(
+            Effect.succeedSome(
+              rest === "zip" ? zip : rest === "oversized" ? null : Uint8Array.of(1, 2, 3),
+            ),
+          );
+        }
+        mockedExecute.mockImplementationOnce((input) =>
+          Effect.sync(() => {
+            NodeFS.writeFileSync(input.args[input.args.indexOf("--out-file") + 1] ?? "", zip);
+            return output("");
+          }),
+        );
+        const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
+
+        const blobs = yield* cli.readBlobs({
+          cwd: "/w",
+          location: {
+            project: "platform",
+            repository: "web",
+            apiUrl: "https://dev.azure.com/acme/p1/_apis/git/repositories/r1",
+          },
+          objectIds: [id.toUpperCase()],
+        });
+
+        expect(Object.fromEntries(blobs)).toEqual(
+          rest === "oversized" ? {} : { [id]: { contents: "text\n", isBinary: false } },
+        );
+        expect(mockedPostForZip.mock.calls[0]?.[0]).toMatchObject({
+          url: "https://dev.azure.com/acme/p1/_apis/git/repositories/r1/blobs",
+          body: [id.toUpperCase()],
+        });
+        expect(mockedExecute).toHaveBeenCalledTimes(rest === "zip" || rest === "oversized" ? 0 : 1);
       }),
   );
 

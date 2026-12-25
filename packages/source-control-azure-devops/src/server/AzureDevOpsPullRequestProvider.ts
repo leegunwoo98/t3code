@@ -58,7 +58,7 @@ const LOCATION_CACHE_CAPACITY = 128;
 const CHANGES_CACHE_CAPACITY = 32;
 
 /**
- * Files whose contents one `az` run fetches. The run costs about the same for 10 blobs as for
+ * Files whose contents one read fetches. An `az` run costs about the same for 10 blobs as for
  * 100, and a slice rarely spends this many before its budgets close it.
  */
 const BLOB_BATCH_FILES = 100;

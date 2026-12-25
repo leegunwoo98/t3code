@@ -483,6 +483,36 @@ it.effect("tries a corrected saved token at once, and not the one refused", () =
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("posts for a zip, telling one over its limit from an unavailable answer", () => {
+  const zip = Uint8Array.of(0x50, 0x4b, 0xff, 0x00);
+  const { execute, layer } = setup({
+    respond: (request) =>
+      request.url.includes("/acme/")
+        ? new Response(zip, { headers: { "content-type": "application/zip; api-version=7.1" } })
+        : ok({}),
+  });
+  const post = (url: string, maxOutputBytes: number) =>
+    AzureDevOpsRest.AzureDevOpsRest.use((rest) =>
+      rest.postForZip({ cwd: "/w", url, body: ["a"], maxOutputBytes }),
+    );
+  return Effect.gen(function* () {
+    const read = yield* post(ACME, 4);
+    assert.deepStrictEqual(
+      Option.map(read, (bytes) => [...(bytes ?? [])]),
+      Option.some([...zip]),
+    );
+    const request = execute.mock.calls[0]?.[0];
+    expect(request?.method).toBe("POST");
+    assert(request?.body._tag === "Uint8Array");
+    expect(new TextDecoder().decode(request.body.body)).toBe('["a"]');
+    expect(request.body.contentType).toBe("application/json");
+    expect(request.headers.accept).toBe("application/zip");
+    expect(request.headers.authorization).toBe("Bearer t1");
+    assert.deepStrictEqual(yield* post(ACME, 3), Option.some(null));
+    assert.isTrue(Option.isNone(yield* post(GLOBEX, 4)));
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect("keeps repository paths out of HTTP tracing", () => {
   const spans: Array<Tracer.Span> = [];
   const tracer = Tracer.make({
