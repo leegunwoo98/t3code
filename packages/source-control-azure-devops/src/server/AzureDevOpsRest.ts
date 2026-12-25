@@ -9,14 +9,20 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
+import type * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- az's own config path layout, joined for the host platform.
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import {
+  collectUint8StreamChunks,
+  collectUint8StreamText,
+} from "@t3tools/provider-core/server/collectStreamText";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import { retryAtFromHeader } from "@t3tools/source-control-core/server/SourceControlRateLimit";
 
+import { AZ_TIMEOUT_MS } from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsCredentials from "./AzureDevOpsCredentials.ts";
 import { isAzureDevOpsServicesUrl } from "./azureDevOpsPullRequestJson.ts";
 
@@ -30,7 +36,7 @@ const TOKEN_RETRY_MS = 5 * 60_000;
 /** How long an organization that refused the token is read through `az` instead. */
 const ORGANIZATION_RETRY_MS = 15 * 60_000;
 const TOKEN_TIMEOUT_MS = 30_000;
-/** Matches the `az` read deadline, so a stalled request falls back as a stalled process would. */
+/** A JSON read slower than this falls back to `az`. */
 const REQUEST_TIMEOUT_MS = 30_000;
 
 const AccessTokenJson = Schema.fromJsonString(
@@ -81,6 +87,16 @@ export class AzureDevOpsRest extends Context.Service<
       /** Defaults to 7.1; some resources, such as connection data, exist only as previews. */
       readonly apiVersion?: string;
     }) => Effect.Effect<Option.Option<string>, AzureDevOpsRestRateLimitError>;
+    /**
+     * A read Azure takes as a POST and answers with a zip, such as a batch of blobs. `null` is an
+     * archive over `maxOutputBytes`, which `az` would only download again.
+     */
+    readonly postForZip: (input: {
+      readonly cwd: string;
+      readonly url: string;
+      readonly body: unknown;
+      readonly maxOutputBytes: number;
+    }) => Effect.Effect<Option.Option<Uint8Array | null>, AzureDevOpsRestRateLimitError>;
   }
 >()("@t3tools/source-control-azure-devops/server/AzureDevOpsRest") {}
 
@@ -91,6 +107,17 @@ function organizationKey(url: URL): string {
     ? `${url.origin}/${first.toLowerCase()}`
     : url.origin.toLowerCase();
 }
+
+/** The collector drains what it truncates; stopping here closes an oversized download. */
+const upTo = (response: HttpClientResponse.HttpClientResponse, maxBytes: number) => {
+  let received = 0;
+  return {
+    stream: response.stream.pipe(
+      Stream.takeUntil((chunk) => (received += chunk.byteLength) > maxBytes),
+    ),
+    maxBytes,
+  };
+};
 
 const make = Effect.gen(function* () {
   const { process } = yield* SourceControlHost.SourceControlHost;
@@ -186,101 +213,136 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const getJson: AzureDevOpsRest["Service"]["getJson"] = Effect.fn("AzureDevOpsRest.getJson")(
-    function* (input) {
-      const url = URL.parse(input.url);
-      if (url === null || !isAzureDevOpsServicesUrl(url)) return Option.none();
-      const organization = organizationKey(url);
-      // A token saved for this organization is used instead of the az login account, chosen from
-      // the URL as it will be sent. One that cannot be read sends nothing; the az path reports it.
-      // Drop a refused token at the first read after its window, or once the organization uses
-      // another, including reads that end below without sending anything.
-      const now = yield* Clock.currentTimeMillis;
-      for (const [held, refusal] of refusals) {
-        if (refusal.until <= now) refusals.delete(held);
-      }
-      const saved = yield* credentials.savedToken(url.href).pipe(Effect.option);
-      if (Option.isNone(saved)) return Option.none();
-      const access = Option.isSome(saved.value)
-        ? Option.some({ kind: "pat", token: saved.value.value } as const)
-        : yield* token(input.cwd).pipe(
-            Effect.map(Option.map((bearer) => ({ kind: "bearer", bearer }) as const)),
-          );
-      if (access._tag === "None") return Option.none();
-      const credential = access.value;
-      const refusedBy = credential.kind === "pat" ? credential.token : credential.bearer.generation;
-      const refusal = refusals.get(organization);
-      if (refusal !== undefined) {
-        const same =
-          typeof refusal.by === "number" || typeof refusedBy === "number"
-            ? refusal.by === refusedBy
-            : Redacted.value(refusal.by) === Redacted.value(refusedBy);
-        if (same) return Option.none();
-        refusals.delete(organization);
-      }
-      const authorize =
-        credential.kind === "pat"
-          ? HttpClientRequest.basicAuth("", Redacted.value(credential.token))
-          : HttpClientRequest.bearerToken(credential.bearer.token);
+  // The enclosing read already has a span.
+  const send = Effect.fnUntraced(function* <A>(input: {
+    readonly cwd: string;
+    readonly url: string;
+    readonly apiVersion?: string | undefined;
+    readonly request: (url: string) => HttpClientRequest.HttpClientRequest;
+    /** What a real answer is sent as; a sign-in page is not. */
+    readonly mediaType: string;
+    readonly timeoutMs: number;
+    readonly read: (
+      response: HttpClientResponse.HttpClientResponse,
+    ) => Effect.Effect<Option.Option<A>, HttpClientError.HttpClientError>;
+  }): Effect.fn.Return<Option.Option<A>, AzureDevOpsRestRateLimitError> {
+    const url = URL.parse(input.url);
+    if (url === null || !isAzureDevOpsServicesUrl(url)) return Option.none();
+    const organization = organizationKey(url);
+    // A token saved for this organization is used instead of the az login account, chosen from
+    // the URL as it will be sent. One that cannot be read sends nothing; the az path reports it.
+    // Drop a refused token at the first read after its window, or once the organization uses
+    // another, including reads that end below without sending anything.
+    const now = yield* Clock.currentTimeMillis;
+    for (const [held, refusal] of refusals) {
+      if (refusal.until <= now) refusals.delete(held);
+    }
+    const saved = yield* credentials.savedToken(url.href).pipe(Effect.option);
+    if (Option.isNone(saved)) return Option.none();
+    const access = Option.isSome(saved.value)
+      ? Option.some({ kind: "pat", token: saved.value.value } as const)
+      : yield* token(input.cwd).pipe(
+          Effect.map(Option.map((bearer) => ({ kind: "bearer", bearer }) as const)),
+        );
+    if (access._tag === "None") return Option.none();
+    const credential = access.value;
+    const refusedBy = credential.kind === "pat" ? credential.token : credential.bearer.generation;
+    const refusal = refusals.get(organization);
+    if (refusal !== undefined) {
+      const same =
+        typeof refusal.by === "number" || typeof refusedBy === "number"
+          ? refusal.by === refusedBy
+          : Redacted.value(refusal.by) === Redacted.value(refusedBy);
+      if (same) return Option.none();
+      refusals.delete(organization);
+    }
+    const authorize =
+      credential.kind === "pat"
+        ? HttpClientRequest.basicAuth("", Redacted.value(credential.token))
+        : HttpClientRequest.bearerToken(credential.bearer.token);
 
-      url.searchParams.set("api-version", input.apiVersion ?? REST_API_VERSION);
-      const request = HttpClientRequest.get(url.toString()).pipe(
-        authorize,
-        HttpClientRequest.acceptJson,
-      );
-      return yield* httpClient.execute(request).pipe(
-        Effect.flatMap(
-          Effect.fnUntraced(function* (response) {
-            const json = (response.headers["content-type"] ?? "").includes("application/json");
-            const at = yield* Clock.currentTimeMillis;
-            const retryAt = retryAtFromHeader(response.headers["retry-after"], at);
-            // A refused credential answers 401, or 203 with a sign-in page.
-            if (response.status === 401 || (response.status < 300 && !json)) {
-              if (
-                credential.kind === "pat" ||
-                (credential.bearer.accountGeneration === accountGeneration &&
-                  credential.bearer.generation === held?.generation)
-              ) {
-                refusals.set(organization, { until: at + ORGANIZATION_RETRY_MS, by: refusedBy });
-              }
-              if (response.status !== 401 || retryAt === undefined) return Option.none<string>();
+    url.searchParams.set("api-version", input.apiVersion ?? REST_API_VERSION);
+    const request = input
+      .request(url.toString())
+      .pipe(authorize, HttpClientRequest.accept(input.mediaType));
+    return yield* httpClient.execute(request).pipe(
+      Effect.flatMap(
+        Effect.fnUntraced(function* (response) {
+          const expected = (response.headers["content-type"] ?? "").includes(input.mediaType);
+          const at = yield* Clock.currentTimeMillis;
+          const retryAt = retryAtFromHeader(response.headers["retry-after"], at);
+          // A refused credential answers 401, or 203 with a sign-in page.
+          if (response.status === 401 || (response.status < 300 && !expected)) {
+            if (
+              credential.kind === "pat" ||
+              (credential.bearer.accountGeneration === accountGeneration &&
+                credential.bearer.generation === held?.generation)
+            ) {
+              refusals.set(organization, { until: at + ORGANIZATION_RETRY_MS, by: refusedBy });
             }
-            if (response.status < 200 || response.status >= 300) {
-              if (response.status !== 429 && retryAt === undefined) return Option.none<string>();
-              return yield* new AzureDevOpsRestRateLimitError({ status: response.status, retryAt });
-            }
-            // The collector drains what it truncates; stopping here closes an oversized download.
-            let received = 0;
-            const body = yield* collectUint8StreamText({
-              stream: response.stream.pipe(
-                Stream.takeUntil((chunk) => (received += chunk.byteLength) > input.maxOutputBytes),
-              ),
-              maxBytes: input.maxOutputBytes,
-            });
-            return body.truncated || body.invalidUtf8
-              ? Option.none<string>()
-              : Option.some(body.text);
-          }),
-        ),
-        Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
-        Effect.scoped,
-        // Only a successful bearer response needs to check for an account change.
-        Effect.flatMap(
-          Effect.fnUntraced(function* (result) {
-            if (credential.kind === "pat" || Option.isNone(result)) return result;
-            yield* tokenLock.withPermit(followAccount);
-            return credential.bearer.accountGeneration === accountGeneration
-              ? result
-              : Option.none();
-          }),
-        ),
-        Effect.timeoutOrElse({ duration: REQUEST_TIMEOUT_MS, orElse: () => Effect.succeedNone }),
-        Effect.catchTags({ HttpClientError: () => Effect.succeedNone }),
-      );
-    },
+            if (response.status !== 401 || retryAt === undefined) return Option.none<A>();
+          }
+          if (response.status < 200 || response.status >= 300) {
+            if (response.status !== 429 && retryAt === undefined) return Option.none<A>();
+            return yield* new AzureDevOpsRestRateLimitError({ status: response.status, retryAt });
+          }
+          return yield* input.read(response);
+        }),
+      ),
+      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      Effect.scoped,
+      // Only a successful bearer response needs to check for an account change.
+      Effect.flatMap(
+        Effect.fnUntraced(function* (result) {
+          if (credential.kind === "pat" || Option.isNone(result)) return result;
+          yield* tokenLock.withPermit(followAccount);
+          return credential.bearer.accountGeneration === accountGeneration ? result : Option.none();
+        }),
+      ),
+      Effect.timeoutOrElse({ duration: input.timeoutMs, orElse: () => Effect.succeedNone }),
+      Effect.catchTags({ HttpClientError: () => Effect.succeedNone }),
+    );
+  });
+
+  const getJson: AzureDevOpsRest["Service"]["getJson"] = Effect.fn("AzureDevOpsRest.getJson")(
+    (input) =>
+      send({
+        cwd: input.cwd,
+        url: input.url,
+        apiVersion: input.apiVersion,
+        request: HttpClientRequest.get,
+        mediaType: "application/json",
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        read: (response) =>
+          collectUint8StreamText(upTo(response, input.maxOutputBytes)).pipe(
+            Effect.map((body) =>
+              body.truncated || body.invalidUtf8 ? Option.none() : Option.some(body.text),
+            ),
+          ),
+      }),
   );
 
-  return AzureDevOpsRest.of({ getJson });
+  const postForZip: AzureDevOpsRest["Service"]["postForZip"] = Effect.fn(
+    "AzureDevOpsRest.postForZip",
+  )((input) =>
+    send({
+      cwd: input.cwd,
+      url: input.url,
+      request: (url) =>
+        HttpClientRequest.post(url).pipe(HttpClientRequest.bodyJsonUnsafe(input.body)),
+      mediaType: "application/zip",
+      // An archive takes as long as its size needs, so it gets the time `az` would.
+      timeoutMs: AZ_TIMEOUT_MS,
+      read: (response) =>
+        collectUint8StreamChunks(upTo(response, input.maxOutputBytes)).pipe(
+          Effect.map(({ chunks, bytes, truncated }) =>
+            Option.some(truncated ? null : Buffer.concat(chunks, bytes)),
+          ),
+        ),
+    }),
+  );
+
+  return AzureDevOpsRest.of({ getJson, postForZip });
 });
 
 export const layer = Layer.effect(AzureDevOpsRest, make);
